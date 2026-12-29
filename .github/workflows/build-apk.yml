@@ -1,5 +1,55 @@
+name: Build Debug APK
 
+# GitHub 저장소에 푸시하거나, Actions 탭에서 "Run workflow"를 누르면
+# 자동으로 디버그 APK(app-debug.apk)를 빌드해 Artifact로 올려 줍니다.
+# 이 프로젝트에는 gradle-wrapper.jar가 포함되어 있지 않으므로
+# 워크플로가 Gradle 8.7을 직접 설치해 `gradle assembleDebug`로 빌드합니다.
 
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build debug APK (JDK 17)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK cmdline-tools
+        uses: android-actions/setup-android@v3
+        with:
+          # 기본값 'tools platform-tools'의 구버전 tools 패키지는 건너뛰고
+          # 아래 단계에서 필요한 패키지만 직접 설치합니다.
+          packages: ''
+
+      - name: Install Android platform 34 and build-tools 34.0.0
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Show Gradle and Java version
+        run: |
+          java -version
+          gradle --version
 
       - name: Build debug APK
         run: gradle --no-daemon --stacktrace assembleDebug
@@ -14,6 +64,4 @@
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
-
-
 
