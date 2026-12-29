@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.role.RoleManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -30,7 +31,15 @@ import androidx.core.content.ContextCompat
 import java.util.Locale
 
 /**
- * 전화 발신 → 통화 연결 감지(OFFHOOK) → 대기 → 한국어 TTS 낭독 → 종료 시퀀스를 수행하는 포그라운드 서비스.
+ * 전화 발신 → 상대방 수신(Call.STATE_ACTIVE) 감지 → 대기 → 한국어 TTS 낭독 → 종료 시퀀스를 수행하는 포그라운드 서비스.
+ *
+ * v1.1.0(Android 12 InCallService 업그레이드):
+ *  - 이 앱이 기본 전화 앱(RoleManager.ROLE_DIALER)이면 시스템 InCallService(CallInCallService)가 받는
+ *    Call.STATE_ACTIVE(상대방이 실제로 받은 순간) 이벤트가 올 때만 낭독을 시작한다.
+ *    STATE_DIALING / STATE_RINGING 에서는 절대 말하지 않는다.
+ *  - 기본 전화 앱이 아니면 예전처럼 TelephonyCallback 의 CALL_STATE_OFFHOOK + 대기 타이머 방식으로
+ *    폴백 동작한다(로그에 폴백 모드임을 분명히 표시).
+ *  - 낭독 반복이 끝나면 CallInCallService.disconnectActiveCall() 로 통화를 깔끔하게 자동 종료한다.
  *
  * Android 14 호환을 위해 포그라운드 서비스 타입은 mediaPlayback 을 사용한다.
  * (phoneCall 타입은 Android 14+에서 기본 통화 앱 또는 MANAGE_OWN_CALLS 권한이 있어야 시작되므로
@@ -57,6 +66,10 @@ class CallTtsService : Service() {
     private var stopped = false
     private var foregroundStarted = false
 
+    /** true = 기본 전화 앱(ROLE_DIALER) 보유 → InCallService 의 Call.STATE_ACTIVE 로만 낭독 시작 */
+    private var dialerMode = false
+    private var inCallListenerRegistered = false
+
     private var activeNumber = ""
     private var activeText = ""
     private var activeMode = MODE_SPEAKER
@@ -77,9 +90,29 @@ class CallTtsService : Service() {
     private var originalVoiceVolume = -1
     private var volumeChanged = false
 
+    private val inCallListener = object : CallInCallService.Listener {
+        override fun onCallActive(number: String) {
+            mainHandler.post { handleInCallActive(number) }
+        }
+
+        override fun onCallEnded(number: String) {
+            mainHandler.post { handleInCallEnded(number) }
+        }
+    }
+
     private val connectTimeoutRunnable = Runnable {
         if (!stopped && !finished && !callConnected) {
-            fail("통화 연결을 ${CONNECT_TIMEOUT_MS / 1000}초 안에 감지하지 못했습니다. USIM 인식 여부와 통화 앱 화면을 확인해 주세요.")
+            if (dialerMode) {
+                // STATE_ACTIVE(상대방 수신)가 오지 않음 → 무응답/거절/부재중으로 보고 낭독하지 않고 종료
+                log(
+                    "상대방이 ${CALL_ACTIVE_TIMEOUT_MS / 1000}초 안에 받지 않아(무응답/거절/부재중) 낭독하지 않고 통화를 종료합니다.",
+                    LEVEL_WARN
+                )
+                tryEndCall()
+                cleanupAndStop("통화 종료 감지")
+            } else {
+                fail("통화 연결을 ${CONNECT_TIMEOUT_MS / 1000}초 안에 감지하지 못했습니다. USIM 인식 여부와 통화 앱 화면을 확인해 주세요.")
+            }
         }
     }
 
@@ -104,6 +137,7 @@ class CallTtsService : Service() {
                     // 실행 중에 새 요청이 들어오면 기존 시퀀스를 정리하고 처음부터 다시 시작한다.
                     mainHandler.removeCallbacksAndMessages(null)
                     unregisterCallStateListener()
+                    unregisterInCallListener()
                     releaseTts()
                     restoreAudioState()
                     releaseWakeLock()
@@ -131,6 +165,7 @@ class CallTtsService : Service() {
         if (!stopped) {
             stopped = true
             unregisterCallStateListener()
+            unregisterInCallListener()
             releaseTts()
             restoreAudioState()
             releaseWakeLock()
@@ -157,10 +192,14 @@ class CallTtsService : Service() {
         resetState()
         sessionId++
         started = true
+        dialerMode = isDefaultDialer()
         activeNumber = p.number
         activeText = p.text
         activeMode = p.mode
-        activeDelayMs = p.delaySeconds * 1000L
+        // STATE_ACTIVE(상대방 수신) 뒤 숨 고르기 시간. 기본 전화 앱이 아니면 OFFHOOK 폴백이므로
+        // 수신 전 발화를 막기 위해 최소 FALLBACK_MIN_DELAY_MS 를 보장한다.
+        val requestedDelayMs = p.delaySeconds * 1000L
+        activeDelayMs = if (dialerMode) requestedDelayMs else maxOf(requestedDelayMs, FALLBACK_MIN_DELAY_MS)
         activeRate = p.rate
         totalRepeats = p.repeatCount
         repeatsRemaining = p.repeatCount
@@ -190,7 +229,36 @@ class CallTtsService : Service() {
         acquireWakeLock()
         updateStatus("TTS 준비 중")
         log("요청 접수: 번호=$activeNumber, 텍스트 ${activeText.length}자, ${totalRepeats}회, 대기 ${p.delaySeconds}초, 모드=$activeMode, 속도 ${formatRate(activeRate)}x")
+        if (dialerMode) {
+            log(
+                "기본 전화 앱(ROLE_DIALER) 보유 — InCallService의 Call.STATE_ACTIVE(상대방이 받은 순간) 신호로만 낭독을 시작합니다. (수신 후 대기 ${activeDelayMs / 1000}초)",
+                LEVEL_OK
+            )
+        } else {
+            log(
+                "기본 전화 앱이 아니어서 OFFHOOK 폴백 모드로 동작합니다. (CALL_STATE_OFFHOOK 감지 + ${activeDelayMs / 1000}초 대기 후 낭독)",
+                LEVEL_WARN
+            )
+            if (activeDelayMs > requestedDelayMs) {
+                log("OFFHOOK 폴백에서는 상대방 수신 전 발화를 막기 위해 최소 ${FALLBACK_MIN_DELAY_MS / 1000}초를 기다립니다.", LEVEL_INFO)
+            }
+        }
         initTts()
+    }
+
+    /** 이 앱이 기본 전화 앱(RoleManager.ROLE_DIALER)인지 확인한다. */
+    private fun isDefaultDialer(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = getSystemService(RoleManager::class.java)
+                rm != null && rm.isRoleHeld(RoleManager.ROLE_DIALER)
+            } else {
+                val tm = getSystemService(TelecomManager::class.java)
+                tm?.defaultDialerPackage == packageName
+            }
+        } catch (e: Exception) {
+            false
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -258,7 +326,11 @@ class CallTtsService : Service() {
         ttsReady = true
         log("한국어 TTS 준비 완료", LEVEL_OK)
 
-        registerCallStateListener()
+        if (dialerMode) {
+            registerInCallListener()
+        } else {
+            registerCallStateListener()
+        }
         updateStatus("발신 준비 중")
         placeCall()
     }
@@ -339,8 +411,91 @@ class CallTtsService : Service() {
         legacyListener = null
     }
 
+    // ---------------------------------------------------------------------
+    // InCallService(STATE_ACTIVE) 감지 — 기본 전화 앱 모드
+    // ---------------------------------------------------------------------
+
+    private fun registerInCallListener() {
+        CallInCallService.addListener(inCallListener)
+        inCallListenerRegistered = true
+        log(
+            "InCallService 연결 대기: 발신 중(STATE_DIALING)·벨 울림(STATE_RINGING)에는 말하지 않고, 상대방이 받은 순간(Call.STATE_ACTIVE)에만 낭독을 시작합니다.",
+            LEVEL_INFO
+        )
+        if (!CallInCallService.isConnected()) {
+            log(
+                "아직 InCallService가 바인딩되지 않았습니다. 기본 전화 앱 역할(ROLE_DIALER)이 유지되는지 확인해 주세요.",
+                LEVEL_WARN
+            )
+        }
+    }
+
+    private fun unregisterInCallListener() {
+        if (inCallListenerRegistered) {
+            CallInCallService.removeListener(inCallListener)
+            inCallListenerRegistered = false
+        }
+    }
+
+    /** CallInCallService 가 Call.STATE_ACTIVE(상대방이 실제로 받은 순간)를 알려 왔을 때만 호출된다. */
+    private fun handleInCallActive(number: String) {
+        if (stopped || finished) return
+        if (!started || !callPlaced) return
+        if (callConnected) return
+        if (!sameNumber(number, activeNumber)) {
+            log("다른 번호(${number.ifEmpty { "알 수 없음" }})의 통화가 활성화되어 이번 요청의 낭독은 시작하지 않습니다.", LEVEL_WARN)
+            return
+        }
+        callConnected = true
+        mainHandler.removeCallbacks(connectTimeoutRunnable)
+        updateStatus("통화 연결됨 (STATE_ACTIVE)")
+        log(
+            "상대방 수신 확인(STATE_ACTIVE) — ${activeDelayMs / 1000}초 뒤 낭독을 시작합니다.",
+            LEVEL_OK
+        )
+        updateNotification("통화 연결됨(ACTIVE) · ${activeDelayMs / 1000}초 대기")
+
+        applyAudioRouting(true)
+        // 통화 앱이 통화 연결 직후 오디오 라우팅을 덮어쓸 수 있어 한 번 더 적용한다.
+        mainHandler.postDelayed({
+            if (!stopped && !finished && callConnected) applyAudioRouting(false)
+        }, 700L)
+
+        mainHandler.postDelayed({
+            if (!stopped && !finished && callConnected) speakNext()
+        }, activeDelayMs)
+    }
+
+    /** CallInCallService 가 통화 종료(STATE_DISCONNECTED / onCallRemoved)를 알려 왔을 때 호출된다. */
+    private fun handleInCallEnded(number: String) {
+        if (stopped || finished) return
+        if (!started) return
+        if (!sameNumber(number, activeNumber)) return
+        mainHandler.removeCallbacks(connectTimeoutRunnable)
+        if (callConnected) {
+            log("통화가 종료되었습니다. (상대방 또는 시스템)", LEVEL_WARN)
+            cleanupAndStop("통화 종료 감지")
+        } else if (callPlaced) {
+            log("상대방이 받기 전에 통화가 종료되었습니다(거절·부재중·취소). 낭독하지 않습니다.", LEVEL_WARN)
+            cleanupAndStop("통화 종료 감지")
+        }
+    }
+
+    /** 번호를 알 수 없으면 통과, 둘 다 알면 끝자리 7~9자리까지 비교한다. */
+    private fun sameNumber(a: String, b: String): Boolean {
+        val da = CallParams.normalizeNumber(a)
+        val db = CallParams.normalizeNumber(b)
+        if (da.isEmpty() || db.isEmpty()) return true
+        if (da == db) return true
+        val len = minOf(da.length, db.length, 9)
+        if (len < 7) return false
+        return da.takeLast(len) == db.takeLast(len)
+    }
+
     private fun handleCallState(state: Int) {
         if (stopped || finished) return
+        // 기본 전화 앱 모드에서는 CALL_STATE_OFFHOOK 를 통화 연결로 간주하지 않는다.
+        if (dialerMode) return
         when (state) {
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 if (!callConnected) {
@@ -370,8 +525,12 @@ class CallTtsService : Service() {
             startActivity(callIntent)
             callPlaced = true
             updateStatus("발신 중")
-            log("전화 발신: $activeNumber", LEVEL_OK)
-            mainHandler.postDelayed(connectTimeoutRunnable, CONNECT_TIMEOUT_MS)
+            val timeoutMs = if (dialerMode) CALL_ACTIVE_TIMEOUT_MS else CONNECT_TIMEOUT_MS
+            log(
+                "전화 발신: $activeNumber (${if (dialerMode) "상대방 수신 STATE_ACTIVE" else "OFFHOOK"} 최대 ${timeoutMs / 1000}초 대기)",
+                LEVEL_OK
+            )
+            mainHandler.postDelayed(connectTimeoutRunnable, timeoutMs)
         } catch (e: SecurityException) {
             fail("전화 걸기 권한이 없습니다: ${e.message}")
         } catch (e: Exception) {
@@ -379,11 +538,12 @@ class CallTtsService : Service() {
         }
     }
 
+    /** OFFHOOK 폴백 모드(기본 전화 앱이 아닐 때)에서만 불린다. */
     private fun onCallConnected() {
         callConnected = true
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         updateStatus("통화 연결 감지")
-        log("통화 연결 감지(OFFHOOK) — ${activeDelayMs / 1000}초 뒤 낭독을 시작합니다.", LEVEL_OK)
+        log("통화 연결 감지(CALL_STATE_OFFHOOK · OFFHOOK 폴백 모드) — ${activeDelayMs / 1000}초 뒤 낭독을 시작합니다.", LEVEL_OK)
         updateNotification("통화 연결됨 · ${activeDelayMs / 1000}초 대기")
 
         applyAudioRouting(true)
@@ -451,12 +611,18 @@ class CallTtsService : Service() {
     }
 
     private fun tryEndCall() {
+        // 1순위: 기본 전화 앱 InCallService 에 연결된 통화를 Call.disconnect() 로 종료
+        if (CallInCallService.disconnectActiveCall()) {
+            log("통화 종료 요청을 보냈습니다. (InCallService Call.disconnect)", LEVEL_OK)
+            return
+        }
+        // 2순위(폴백): TelecomManager.endCall() — 기본 전화 앱이 아니면 보통 제한된다.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         try {
             val telecom = getSystemService(TelecomManager::class.java)
             val ended = telecom.endCall()
             if (ended) {
-                log("통화 종료 요청을 보냈습니다.", LEVEL_OK)
+                log("통화 종료 요청을 보냈습니다. (TelecomManager.endCall)", LEVEL_OK)
             } else {
                 log("통화를 자동으로 종료하지 못했습니다. 통화 앱에서 직접 종료해 주세요.", LEVEL_WARN)
             }
@@ -737,6 +903,7 @@ class CallTtsService : Service() {
         stopped = true
         mainHandler.removeCallbacksAndMessages(null)
         unregisterCallStateListener()
+        unregisterInCallListener()
         releaseTts()
         restoreAudioState()
         releaseWakeLock()
@@ -812,6 +979,10 @@ class CallTtsService : Service() {
         private const val CHANNEL_ID = "calltts_status"
         private const val NOTIFICATION_ID = 2001
         private const val CONNECT_TIMEOUT_MS = 30_000L
+        /** 기본 전화 앱 모드: 상대방이 이 시간 안에 받지 않으면 낭독하지 않고 종료한다. */
+        private const val CALL_ACTIVE_TIMEOUT_MS = 60_000L
+        /** OFFHOOK 폴백 모드에서 상대방 수신 전 발화를 막기 위한 최소 대기 시간. */
+        private const val FALLBACK_MIN_DELAY_MS = 4_000L
         private const val REPEAT_GAP_MS = 1_200L
         private const val END_CALL_DELAY_MS = 1_200L
         private const val WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L

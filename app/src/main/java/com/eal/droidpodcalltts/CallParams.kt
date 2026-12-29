@@ -13,7 +13,7 @@ import java.util.Locale
  *   number (또는 to, phone)  : 전화번호 (필수). 하이픈·공백·괄호는 자동 제거
  *   text   (또는 message, body) : 읽어 줄 텍스트 (필수, URL 인코딩 필요)
  *   repeat (또는 count)      : 반복 횟수 1~2 (기본 2)
- *   delay  (또는 delaySec)   : 통화 연결 후 대기 초 0~30 (기본 4, 소수 가능)
+ *   delay  (또는 delaySec)   : 통화 연결 후 대기 초 0~30 (기본 1 — STATE_ACTIVE(상대방 수신) 뒤 숨 고르기 시간)
  *   mode                     : speaker(기본) 또는 cable
  *   rate   (또는 speed)      : 말하기 속도 0.8~1.3 (기본 1.0)
  *   auto                     : 0이면 자동 발신하지 않고 화면에 값만 채움 (기본 1 = 자동 발신)
@@ -22,14 +22,14 @@ data class CallParams(
     val number: String,
     val text: String,
     val repeatCount: Int = 2,
-    val delaySeconds: Int = 4,
+    val delaySeconds: Int = 1,
     val mode: String = "speaker",
     val rate: Float = 1.0f
 ) {
     companion object {
         const val SCHEME = "calltts"
         const val DEFAULT_REPEAT = 2
-        const val DEFAULT_DELAY = 4
+        const val DEFAULT_DELAY = 1
         const val DEFAULT_RATE = 1.0f
         const val MIN_REPEAT = 1
         const val MAX_REPEAT = 2

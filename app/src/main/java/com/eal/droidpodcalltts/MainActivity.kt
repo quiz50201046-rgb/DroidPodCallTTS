@@ -1,6 +1,7 @@
 package com.eal.droidpodcalltts
 
 import android.Manifest
+import android.app.role.RoleManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.telecom.TelecomManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.RadioGroup
@@ -46,6 +48,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStop: Button
     private lateinit var tvStatus: TextView
     private lateinit var tvLog: TextView
+    private lateinit var tvDialerStatus: TextView
+    private lateinit var btnSetDialer: Button
 
     private var pendingAutoStart = false
     private var previewTts: TextToSpeech? = null
@@ -83,6 +87,8 @@ class MainActivity : AppCompatActivity() {
         btnStop = findViewById(R.id.btnStop)
         tvStatus = findViewById(R.id.tvStatus)
         tvLog = findViewById(R.id.tvLog)
+        tvDialerStatus = findViewById(R.id.tvDialerStatus)
+        btnSetDialer = findViewById(R.id.btnSetDialer)
 
         tvLog.text = getString(R.string.log_placeholder)
 
@@ -90,6 +96,7 @@ class MainActivity : AppCompatActivity() {
         btnPreview.setOnClickListener { onPreviewClicked() }
         btnCall.setOnClickListener { startCallSequence() }
         btnStop.setOnClickListener { onStopClicked() }
+        btnSetDialer.setOnClickListener { onSetDialerClicked() }
 
         setupPreviewTts()
 
@@ -107,6 +114,11 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshDialerStatus()
     }
 
     override fun onDestroy() {
@@ -149,6 +161,20 @@ class MainActivity : AppCompatActivity() {
                     handleSharedText(shared)
                 } else {
                     appendLog("text/plain 형식의 공유만 지원합니다. (받은 형식: $type)", CallTtsService.LEVEL_WARN)
+                }
+            }
+            Intent.ACTION_DIAL -> {
+                // 기본 전화 앱(ROLE_DIALER)의 ACTION_DIAL 진입 — tel: 번호만 채워 둔다.
+                val raw = intent.data?.schemeSpecificPart ?: ""
+                val dialNumber = CallParams.normalizeNumber(raw)
+                if (dialNumber.isNotEmpty()) {
+                    etNumber.setText(dialNumber)
+                    appendLog(
+                        "전화 걸기(ACTION_DIAL) 요청을 받았습니다: $dialNumber — 읽어 줄 텍스트를 입력한 뒤 [전화 걸고 TTS 낭독]을 눌러 주세요.",
+                        CallTtsService.LEVEL_INFO
+                    )
+                } else {
+                    appendLog("다이얼 화면이 열렸습니다. 번호와 읽어 줄 텍스트를 입력해 주세요.", CallTtsService.LEVEL_INFO)
                 }
             }
         }
@@ -288,6 +314,89 @@ class MainActivity : AppCompatActivity() {
             } else {
                 appendLog("자동 시작을 취소했습니다. 권한을 허용한 뒤 실행 버튼을 눌러 주세요.", CallTtsService.LEVEL_WARN)
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // 기본 전화 앱(ROLE_DIALER) 상태 / 설정
+    // ---------------------------------------------------------------------
+
+    private fun isDefaultDialer(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = getSystemService(RoleManager::class.java)
+                rm != null && rm.isRoleHeld(RoleManager.ROLE_DIALER)
+            } else {
+                val tm = getSystemService(TelecomManager::class.java)
+                tm?.defaultDialerPackage == packageName
+            }
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun refreshDialerStatus() {
+        if (isDefaultDialer()) {
+            tvDialerStatus.text = getString(R.string.dialer_status_yes)
+        } else {
+            tvDialerStatus.text = getString(R.string.dialer_status_no)
+        }
+    }
+
+    private fun onSetDialerClicked() {
+        if (isDefaultDialer()) {
+            refreshDialerStatus()
+            appendLog(
+                "이미 기본 전화 앱으로 설정되어 있습니다. (STATE_ACTIVE 정밀 감지 모드)",
+                CallTtsService.LEVEL_OK
+            )
+            return
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = getSystemService(RoleManager::class.java)
+                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_DIALER)) {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_DIALER), REQ_DIALER_ROLE)
+                    appendLog(
+                        "기본 전화 앱 설정 안내 창을 열었습니다. [기본 전화 앱으로 설정]을 누르면 STATE_ACTIVE 정밀 감지가 켜집니다.",
+                        CallTtsService.LEVEL_INFO
+                    )
+                } else {
+                    appendLog("이 기기에서는 기본 전화 앱 역할을 요청할 수 없습니다.", CallTtsService.LEVEL_WARN)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val intent = Intent(TelecomManager.ACTION_CHANGE_DEFAULT_DIALER)
+                    .putExtra(TelecomManager.EXTRA_CHANGE_DEFAULT_DIALER_PACKAGE_NAME, packageName)
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQ_DIALER_ROLE)
+                appendLog("기본 전화 앱 설정 창을 열었습니다.", CallTtsService.LEVEL_INFO)
+            }
+        } catch (e: Exception) {
+            appendLog(
+                "기본 전화 앱 설정 창을 열지 못했습니다: ${e.javaClass.simpleName} ${e.message ?: ""}",
+                CallTtsService.LEVEL_ERROR
+            )
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_DIALER_ROLE) return
+        refreshDialerStatus()
+        if (isDefaultDialer()) {
+            appendLog(
+                "기본 전화 앱으로 설정되었습니다. 이제 상대방이 받은 순간(Call.STATE_ACTIVE)에만 낭독을 시작합니다.",
+                CallTtsService.LEVEL_OK
+            )
+        } else {
+            appendLog(
+                "기본 전화 앱 설정이 완료되지 않았습니다. 지금은 OFFHOOK 폴백 모드로 동작합니다.",
+                CallTtsService.LEVEL_WARN
+            )
         }
     }
 
@@ -476,5 +585,6 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQ_PERMISSIONS = 1001
+        private const val REQ_DIALER_ROLE = 1002
     }
 }
