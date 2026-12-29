@@ -15,4 +15,10 @@
     <color name="notice_text">#6D4C00</color>
     <color name="stop_red">#B71C1C</color>
     <color name="ic_launcher_background">#1B5E20</color>
+
+    <!-- 통화 화면(InCallActivity) -->
+    <color name="incall_bg">#0D1B10</color>
+    <color name="incall_text_secondary">#A5D6A7</color>
+    <color name="incall_accent">#7CFC9A</color>
+    <color name="incall_answer_green">#2E7D32</color>
 </resources>

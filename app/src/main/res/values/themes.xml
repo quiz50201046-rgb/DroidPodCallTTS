@@ -9,6 +9,14 @@
         <item name="android:windowBackground">@color/bg_light</item>
     </style>
 
+    <style name="Theme.DroidPodCallTTS.InCall" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/brand_primary</item>
+        <item name="colorPrimaryVariant">@color/brand_primary_dark</item>
+        <item name="colorOnPrimary">@color/white</item>
+        <item name="android:statusBarColor">@color/incall_bg</item>
+        <item name="android:windowBackground">@color/incall_bg</item>
+    </style>
+
     <style name="SectionLabel">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
