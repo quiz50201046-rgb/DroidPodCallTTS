@@ -279,11 +279,12 @@ class CallInCallService : InCallService() {
                 if (call.state == Call.STATE_RINGING) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         call.reject(false, null)
+                        Log.d(TAG, "수신 거절 요청: ${numberOrEmpty(call)}")
                     } else {
-                        @Suppress("DEPRECATION")
-                        call.reject(false)
+                        // API 26~27: 단일 인자 reject(boolean) 오버로드가 SDK 34에서 사라져 disconnect 로 대체한다.
+                        call.disconnect()
+                        Log.d(TAG, "수신 통화 종료 요청(구버전): ${numberOrEmpty(call)}")
                     }
-                    Log.d(TAG, "수신 거절 요청: ${numberOrEmpty(call)}")
                 } else {
                     call.disconnect()
                     Log.d(TAG, "통화 종료 요청: ${numberOrEmpty(call)}")
