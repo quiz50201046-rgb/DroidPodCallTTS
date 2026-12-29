@@ -9,6 +9,21 @@
 
 ---
 
+## 0. v1.1.0 변경 사항 — Android 12 InCallService(`Call.STATE_ACTIVE`) 업그레이드
+
+`versionCode 2` / `versionName "1.1.0-incall"`
+
+- **기본 전화 앱(ROLE_DIALER) 자격 요건 충족**: `MainActivity`에 `ACTION_DIAL`(+`tel`, DEFAULT/BROWSABLE) 및 `ACTION_DIAL`(DEFAULT) 인텐트 필터, `CallInCallService : InCallService`(BIND_INCALL_SERVICE, `IN_CALL_SERVICE_UI=true`, `android.telecom.InCallService`), `InCallActivity`(singleTask, showWhenLocked, turnScreenOn) 등록.
+- **정확히 "상대방이 받은 직후"에만 말함**: `CallInCallService`가 `Call.Callback.onStateChanged`에서 `Call.STATE_ACTIVE`를 받은 순간에만 `CallTtsService`에 신호를 보낸다. `STATE_DIALING` / `STATE_RINGING`에서는 절대 TTS를 시작하지 않는다. `STATE_DISCONNECTED`면 즉시 종료 신호를 보내고 통화 화면을 닫는다.
+- **기본 전화 앱 상태 표시·설정 버튼**: 메인 화면 상단에 `기본 전화 앱: 설정됨(STATE_ACTIVE 정밀 감지)` / `기본 전화 앱: 미설정(OFFHOOK 폴백)` 표시와 **`기본 전화 앱 설정`** 버튼(`RoleManager.createRequestRoleIntent(RoleManager.ROLE_DIALER)`).
+- **대기 시간(delay)**: `STATE_ACTIVE` 뒤 숨 고르기 시간이므로 기본값을 **1초**로 단축(`calltts://...&delay=4`처럼 명시한 값은 그대로 존중). 기본 전화 앱이 아닌 OFFHOOK 폴백에서는 상대방 수신 전 발화를 막기 위해 최소 4초를 기다린다.
+- **자동 선종료**: 낭독 반복이 끝나면 `CallInCallService.disconnectActiveCall()` → `Call.disconnect()`로 통화를 끊는다. 응답 타임아웃은 기본 전화 앱 모드에서 60초(무응답/거절/부재중이면 낭독하지 않고 종료).
+- **통화 화면(InCallActivity)**: 상대방 번호, 상태 텍스트(발신 중 / 수신 중 / 통화 연결됨(ACTIVE) / 종료됨), 받기 · 스피커 토글 · 통화 종료 버튼.
+- **폴백 유지**: 기본 전화 앱이 아니면 예전처럼 `CALL_STATE_OFFHOOK` + 대기 타이머로 동작하며, 로그에 `기본 전화 앱이 아니어서 OFFHOOK 폴백 모드로 동작합니다`라고 표시된다.
+- 기존 `calltts://call?...` 딥링크·텍스트 공유·UI·권한 요청·미리 듣기·중지·2회 반복·선종료 기능은 그대로 유지된다.
+
+---
+
 ## 1. 이 앱은 무엇을 하고, 무엇을 못 하나 (꼭 먼저 읽어 주세요)
 
 ### 1-1. 실제 동작 흐름
